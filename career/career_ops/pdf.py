@@ -20,6 +20,9 @@ def _in_private(path: Path) -> Path:
 
 def _generate(blocks: list[dict], output: Path) -> dict:
     # Keep optional PDF packages out of module imports, so basic CLI remains usable.
+    if any(block["kind"] == "project" for block in blocks):
+        from .resume_page import render
+        return render(blocks, output)
     from reportlab.lib import colors
     from reportlab.lib.enums import TA_LEFT
     from reportlab.lib.pagesizes import A4

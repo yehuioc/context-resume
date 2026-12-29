@@ -117,6 +117,21 @@ def test_days_are_guaranteed_minimum_not_possible_maximum(candidate):
     assert categories(assess(job("每周6天"), candidate))["weekly_availability"]["status"] == "not_met"
 
 
+def test_onsite_has_named_cities_and_duration_is_a_lower_bound(candidate):
+    candidate["availability"].update(onsite_locations=["广州", "深圳"], duration_months=6, duration_is_minimum=True)
+    for city in ["广州", "深圳市南山区"]:
+        result = assess(job("线下实习，每周4天，连续实习半年以上", location=city, work_mode="onsite"), candidate)
+        assert categories(result)["work_mode"]["status"] == "direct"
+        assert categories(result)["duration"]["status"] == "direct"
+        assert not any(r["category"] == "work_mode" for r in result["U"])
+    for city in ["佛山", "广州、上海", "广东", "深圳以外"]:
+        result = assess(job("线下办公", location=city, work_mode="onsite"), candidate)
+        assert categories(result)["work_mode"]["status"] == "unknown"
+    assert categories(assess(job("至少实习9个月"), candidate))["duration"]["status"] == "unknown"
+    assert categories(assess(job("实习3–6个月"), candidate))["duration"]["status"] == "direct"
+    assert categories(assess(job("实习6个月，尽快到岗"), candidate))["start_date"]["status"] == "unknown"
+
+
 def test_start_date_only_required_when_jd_requests(candidate):
     result = assess(job("了解MCP"), candidate)
     assert not any(u["category"] == "start_date" for u in result["U"])

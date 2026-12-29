@@ -16,6 +16,25 @@ def run_status(tmp_path, *arguments, environment=None):
     return json.loads(result.stdout)
 
 
+def test_mail_receipts_accept_utf8_with_or_without_bom_and_replay_once(tmp_path):
+    db = tmp_path / "external.sqlite3"
+    record = dict(message_id="1020304050607080", thread_id="1020304050607080",
+                  label_ids=["SENT"], company="示例", role_title="实习", location="广州",
+                  source_url="https://example.org/jobs", subject="实习咨询", attachment_count=0,
+                  recipient="jobs@example.org", sent_at="2026-12-07T11:00:00+08:00")
+    failure = dict(message_id=record["message_id"], thread_id=record["thread_id"],
+                   notice_id="1020304050607081", failed_at="2026-12-07T11:05:00+08:00",
+                   recipient=record["recipient"], smtp_code="550")
+    for action, value in [("record-sent-email", record), ("record-email-failure", failure)]:
+        for encoding, created in [("utf-8-sig", True), ("utf-8", False)]:
+            result = subprocess.run(
+                [sys.executable, "-B", "-m", "career_ops", "--db", str(db), action, "--receipt-stdin"],
+                input=json.dumps(value, ensure_ascii=False).encode(encoding),
+                cwd=PROJECT_ROOT, capture_output=True)
+            data = json.loads(result.stdout)
+            assert result.returncode == 0 and data["ok"] and data["created"] is created, data
+
+
 def test_status_reports_actual_default_and_explicit_fact_sources(tmp_path):
     assert Path(run_status(tmp_path)["candidate_authority"]) == DEFAULT_PROFILE
     example = PROJECT_ROOT / "examples/career-profile.json"

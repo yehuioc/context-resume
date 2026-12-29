@@ -6,7 +6,7 @@ from career_ops.config import private_path
 import pytest
 
 from career_ops.candidate import CandidateError, canonical_hash, sha256_bytes
-from career_ops.materials import MaterialError, build_packet, verify_packet, resume_html
+from career_ops.materials import MaterialError, build_packet, verify_packet, resume_html, _select_facts
 from career_ops.matching import assess
 from career_ops.pdf import inspect_pdf
 from test_matching import make_candidate, job
@@ -102,3 +102,33 @@ def test_packet_cannot_write_personal_data_outside_private(packet_context):
     candidate, observation, assessment, _ = packet_context
     with pytest.raises(MaterialError, match="private"):
         build_packet(observation, candidate, assessment, Path(__file__).parent / "not-private")
+
+
+def test_contact_examples_prefer_the_matching_action_over_a_general_project_metric(packet_context):
+    from career_ops.materials import _contact_examples
+    candidate = copy.deepcopy(packet_context[0])
+    base = next(f for f in candidate["facts"] if f["id"] == "PB")
+    base["text"] = "检索速度提高。"
+    candidate["facts"].extend([{**base, "id":"DB", "project_id":"personal", "text":"将自己的日报归档到飞书。"},
+                               {**base, "id":"XX", "project_id":"not-selected", "text":"从飞书取数。"}])
+    for key in ("primary_fact_ids", "evidence_fact_ids"):
+        candidate["materials"][key] = ["PB", "DB", "XX"]
+    candidate["capabilities"] = [{"aliases":["飞书"], "fact_ids":["DB","XX"]}]
+    req = {"priority":"required", "quote":"用飞书改进文档流程", "fact_ids":["PB","DB"]}
+    assert _contact_examples(candidate, {"requirements":[req]}) == ["DB"]
+    assert _contact_examples(candidate, {"requirements":[]}) == []
+
+
+def test_role_family_preserves_reviewed_order_until_requirements_differ(packet_context):
+    candidate, _, _, _ = packet_context
+    candidate = copy.deepcopy(candidate)
+    prototype = next(f for f in candidate["facts"] if f["id"] == "PB")
+    for fact_id, project in (("FF", "fortune"), ("PW", "personal-workbench"), ("DB", "daily-bot")):
+        candidate["facts"].append({**prototype, "id": fact_id, "project_id": project})
+    candidate["materials"]["primary_fact_ids"] = ["FF", "DB", "PW", "PB"]
+    tied = {"job_family": "AI工作流/Agent应用", "requirements": []}
+    selected = _select_facts(candidate, tied)
+    assert [i for i in selected if i in {"FF", "DB", "PW", "PB"}] == ["FF", "DB", "PW", "PB"]
+    relevant = {**tied, "requirements": [{"priority": "required", "quote": "了解MCP", "fact_ids": ["PB"]}]}
+    selected = _select_facts(candidate, relevant)
+    assert [i for i in selected if i in {"FF", "DB", "PW", "PB"}] == ["PB", "FF", "DB", "PW"]

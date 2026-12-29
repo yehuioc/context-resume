@@ -90,6 +90,8 @@ def validate_candidate(profile: dict, *, profile_path: Path | None = None,
             raise CandidateError(f"批准变体必须是非空字符串列表：{fact_id}")
         if verify_sources:
             fact["source"] = _check_source(fact.get("source"), profile_path)
+            for source in fact.get("supporting_sources", []):
+                _check_source(source, profile_path)
     for cap in result.get("capabilities", []):
         if cap.get("status") not in STATUSES or not cap.get("id"):
             raise CandidateError("能力必须声明 ID 和 direct/partial/unknown/not_met")
@@ -162,6 +164,8 @@ def verify_candidate_current(candidate: dict) -> None:
         raise CandidateError("原始简历已变化，禁止沿用旧 diff")
     for fact in candidate.get("facts", []):
         _check_source(fact["source"], Path(candidate["_profile_path"]) if candidate.get("_profile_path") else None)
+        for source in fact.get("supporting_sources", []):
+            _check_source(source, Path(candidate["_profile_path"]))
 
 
 def approved_text(candidate: dict, fact_id: str, variant: str | None = None) -> str:

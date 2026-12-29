@@ -67,6 +67,10 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--db", default=os.environ.get("CAREER_OPS_DB", str(DEFAULT_DB)))
     p.add_argument("--candidate", help=f"显式指定已审核事实文件；当前默认：{DEFAULT_PROFILE}")
     sub = p.add_subparsers(dest="command", required=True)
+    resume = sub.add_parser("resume", help="从已审核项目表达生成单页简历和对照稿，不登记投递")
+    resume.add_argument("--direction", help="只生成指定方向。默认生成全部，可用 --list 查看")
+    resume.add_argument("--edition", help="新目录名，默认按事实版本命名，已有版本不覆盖")
+    resume.add_argument("--list", action="store_true", help="列出可用方向和目标")
     for name in ("init", "status", "funnel", "next-actions"):
         sub.add_parser(name)
     listing = sub.add_parser("list"); listing.add_argument("--status"); listing.add_argument("--limit", type=int, default=100)
@@ -85,11 +89,79 @@ def parser() -> argparse.ArgumentParser:
     report = sub.add_parser("report"); report.add_argument("--output", default=str(PROJECT_ROOT / "private" / "review" / "index.html")); report.add_argument("--limit", type=int, default=100)
     export = sub.add_parser("export"); export.add_argument("--output", default=str(PROJECT_ROOT / "private" / "exports" / "career-ops-readonly.json"))
     migration = sub.add_parser("migrate-legacy"); migration.add_argument("--source", default=str(PROJECT_ROOT.parent / "legacy" / "var" / "job-agent.sqlite3"))
+    outreach = sub.add_parser("outreach-evidence", help="只读选择本轮JD相关的已审项目事实；不打开求职数据库")
+    outreach.add_argument("--jd-stdin", action="store_true", required=True, help="从标准输入读取原始JD")
+    outreach.add_argument("--max-facts", type=int, default=4)
+    communication = sub.add_parser("communication-evidence", help="只读导出首次与后续沟通共享的已审事实目录")
+    communication.add_argument("--request-stdin", action="store_true", required=True)
+    communication.add_argument("--with-public-artifacts", action="store_true",
+                               help="调用方支持逐句核验公开作品链接时启用。旧版插件仅取已审文字。")
+    boss_register = sub.add_parser("boss-review-register", help="由 Boss 插件登记已采集的私有交流")
+    boss_register.add_argument("--record-stdin", action="store_true", required=True)
+    for name, help_text in (("boss-preflight", "核对指定 BOSS 对象的投递、交流及风险证据"),
+                            ("boss-risk-mark", "追加本人对 BOSS 交流对象的标注或纠错")):
+        sub.add_parser(name, help=help_text).add_argument("--record-stdin", action="store_true", required=True)
+    boss_review = sub.add_parser("boss-review", help="按公司、职位和 HR 查看已登记的 Boss 交流")
+    boss_review.add_argument("--company")
+    boss_review.add_argument("--opportunity", type=int)
+    check = sub.add_parser("mail-preflight", help="只读核对收件历史、附件真实内容与岗位匹配，不发送")
+    check.add_argument("--request-stdin", action="store_true", required=True)
+    mail = sub.add_parser("record-sent-email", help="登记已核对的 Gmail 简历或无附件咨询回执，不能发送邮件")
+    mail.add_argument("--receipt-stdin", action="store_true", required=True)
+    failure = sub.add_parser("record-email-failure", help="登记已核实的单个收件地址永久退信")
+    failure.add_argument("--receipt-stdin", action="store_true", required=True)
+    progress = sub.add_parser("contact-progress", help="分开查看联系、附件发送与回访时间")
+    progress.add_argument("--since", help="起始日期，按北京时间，含当天")
+    progress.add_argument("--include-boss", action="store_true", help="合并同级 BOSS 插件的本地发送回执")
+    progress.add_argument("--html", help="写出本地跟进页，如 private/review/跟进.html")
     return p
 
 
 def run(args: argparse.Namespace) -> object:
+    if args.command == "resume":
+        from .candidate import load_candidate
+        from .editions import build_editions, directions
+        candidate = load_candidate(args.candidate)
+        if args.list:
+            return {"ok": True, "directions": directions(candidate)}
+        return build_editions(candidate, args.direction, args.edition)
+    if args.command == "communication-evidence":
+        from .outreach import export_communication_evidence
+        return export_communication_evidence(json.loads(sys.stdin.read(100001)), candidate_path=args.candidate,
+                                             with_public_artifacts=args.with_public_artifacts)
+    if args.command == "outreach-evidence":
+        from .outreach import MAX_JD_CHARS, export_outreach_evidence
+        # Bound input before allocating or parsing a whole external file.
+        return export_outreach_evidence(sys.stdin.read(MAX_JD_CHARS + 1),
+                                        candidate_path=args.candidate, max_facts=args.max_facts)
+    if args.command == "mail-preflight":
+        from .mail_preflight import preflight
+        return preflight(json.load(sys.stdin), db=args.db, candidate_path=args.candidate)
     with Store(args.db) as store:
+        if args.command == "record-sent-email":
+            from .contact_progress import register_email
+            return {"ok": True, **register_email(store, json.load(sys.stdin))}
+        if args.command == "record-email-failure":
+            from .contact_progress import register_failure
+            return {"ok": True, **register_failure(store, json.load(sys.stdin))}
+        if args.command == "contact-progress":
+            from .contact_progress import overview
+            result = overview(store, since=args.since, include_boss=args.include_boss)
+            if args.html:
+                from .review import render_contacts
+                result["html"] = str(render_contacts(result, args.html))
+            return result
+        if args.command == "boss-review-register":
+            from .boss_review import register
+            return register(store, json.load(sys.stdin))
+        if args.command in {"boss-preflight", "boss-risk-mark"}:
+            from .boss_screening import check, put_mark
+            record = json.load(sys.stdin)
+            return ({"ok": True, "preflight": check(store, record)} if args.command == "boss-preflight"
+                    else put_mark(store, record))
+        if args.command == "boss-review":
+            from .boss_review import overview
+            return {"ok": True, "companies": overview(store, company=args.company, opportunity_id=args.opportunity)}
         workflow = Workflow(store, args.candidate)
         command = args.command
         if command in {"init", "status"}:
@@ -188,6 +260,8 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     args = parser().parse_args(argv)
+    if args.command in {"outreach-evidence", "communication-evidence", "mail-preflight", "record-sent-email", "record-email-failure", "boss-review-register", "boss-preflight", "boss-risk-mark"} and hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8-sig")
     try:
         result = run(args)
         write_json(result)

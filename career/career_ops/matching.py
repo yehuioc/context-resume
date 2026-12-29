@@ -10,8 +10,9 @@ import re
 from typing import Any
 
 from .candidate import canonical_hash, sha256_bytes
+from .role_focus import build_guide
 
-ENGINE_VERSION = "career-match-v1"
+ENGINE_VERSION = "career-match-v4"
 CN_DIGITS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
              "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
 NUM = r"(\d+(?:\.\d+)?|[一二两三四五六七八九十])"
@@ -20,6 +21,64 @@ DUTY = re.compile(r"职责|工作内容|what you.ll do|responsibilit", re.I)
 BONUS = re.compile(r"加分|优先|优先考虑|更佳|preferred|nice.to.have|a plus|bonus", re.I)
 OTHER_SECTION = re.compile(r"福利|薪资|待遇|公司介绍|公司简介|企业简介|关于我们|联系我们|投递渠道|申请方式|招聘流程|why.{0,12}(?:join|choose)|benefits|about us|how to apply", re.I)
 LOGISTICS_TEXT = re.compile(r"周一.{0,3}周五|无课|全职实习|每周.{0,12}天|到岗|工作时间|实习.{0,12}(?:月|months)|on.?site|visa|work authori", re.I)
+
+
+# Keep alternatives in one obligation. In particular, 27/29 is a list,
+# 27–29 a range, and 27届及以后 an open-ended interval.
+_YEAR = r"(?<!\d)(?:20\d{2}|2\d)(?!\d)"
+_YEAR_JOIN = r"(?:[/／、，,和与或~～至到—–-]|\bor\b)"
+_COHORT = re.compile(
+    rf"{_YEAR}(?:\s*届?\s*{_YEAR_JOIN}\s*{_YEAR})*"
+    r"\s*(?:届|年毕业(?:生)?|毕业生|graduates?)"
+    r"(?:\s*(?:及|或)?(?:以|之)(?:前|后))?", re.I)
+_COHORT_PREF = re.compile(r"^(?:\s*[（(][^()（）]{1,25}[）)])?\s*(?:毕业生?|在校生)?\s*(?:为主|优先|首选|为佳)")
+_WEEK = re.compile(
+    r"(?:每周|一周|周出勤|每星期|weekly)[^\d天周，,。；;]{0,10}?"
+    r"(?P<more>超过|多于|大于|(?<![≥=])>(?!=))?\s*" + NUM +
+    r"\s*(?:[-~至到～—–]\s*(?:\d+|[一二两三四五六七八九十]))?\s*\+?\s*(?:个工作)?(?:天|日|days?)"
+    r"|(?<![\d.-])" + NUM + r"\s*(?:天|日)\s*[/／]\s*周", re.I)
+
+
+def _graduation_rule(quote: str, year: int | None):
+    found = list(_COHORT.finditer(quote))
+    if not found:
+        return None
+    accepted, labels = [], []
+    for m in found:
+        expr = m.group()
+        years = [int(y) + (2000 if len(y) == 2 else 0) for y in re.findall(_YEAR, expr)]
+        if len(years) == 1 and expr.endswith(("前", "后")):
+            inclusive = bool(re.search(r"(?:及|或)(?:以|之)[前后]$", expr))
+            threshold = years[0]
+            if expr.endswith("后"):
+                ok = year is not None and (year >= threshold if inclusive else year > threshold)
+            else:
+                ok = year is not None and (year <= threshold if inclusive else year < threshold)
+        elif len(years) == 2 and re.search(r"[-~至到～—–]", expr):
+            ok = year is not None and years[0] <= year <= years[1]
+        else:
+            ok = year in years
+        accepted.append(ok)
+        labels.append(expr)
+    # A rejection such as “不接受27届” reverses the condition. It does
+    # not establish that every other cohort is eligible.
+    if re.search(r"(?:不(?:接受|接收|招收|招|考虑|面向)|排除)\s*(?:仅限)?\s*$", quote[:found[0].start()]):
+        status = "not_met" if any(accepted) else "unknown"
+    elif re.search(r"(?:不限届别|届别不限|不限年级|不限制|不卡届别|不限定|不限于)", quote):
+        status = "unknown"
+    elif year is None:
+        status = "unknown"
+    elif any(accepted):
+        status = "direct"
+    elif re.search(r"(?:也可|亦可|可投|也接受|可考虑|欢迎|为主|优先)", quote) and "仅限" not in quote:
+        status = "unknown"
+    else:
+        status = "not_met"
+    return status, "、".join(labels)
+
+
+def _cohort_preferred(text: str):
+    return any(_COHORT_PREF.match(text[m.end():]) for m in _COHORT.finditer(text))
 
 
 def jd_text(job: dict) -> str:
@@ -47,9 +106,24 @@ def _term_present(term: str, text: str) -> bool:
     return term.casefold() in text.casefold()
 
 
+_HEADING = re.compile(
+    r"^(?:[一二三四五六七八九十\d]+[.．、)）]\s*)?(?:【|\[|#+\s*)?"
+    r"(?P<title>岗位职责|岗位描述|工作职责|工作内容|主要职责|职位职责|职位描述|职责|"
+    r"应聘条件|任职要求|任职资格|岗位要求|职位要求|招聘要求|任职条件|任职资质|职位资格|岗位资格|"
+    r"加分项|加分条件|优先条件|优先考虑|岗位福利|薪资福利|福利待遇|"
+    r"responsibilities|qualifications|requirements|preferred qualifications|bonus)"
+    r"(?:\s*[】\]]\s*[:：]?|\s*[:：]|\s+(?=\d+[.、)])|$)\s*", re.I)
+
+
 def _spans(text: str):
     """Split clauses while retaining exact source offsets and inherited section."""
-    section = "context" if re.search(r"(?:^|[\n\r])\s*(?:岗位职责|任职要求|任职资格|岗位要求|responsibilities|requirements|qualifications)\s*[:：]?\s*(?:$|[\n\r])", text, re.I) else "required"
+    # A lone benefits/bonus heading cannot hide everything that precedes it.
+    has_body_head = any(
+        (head := _HEADING.match(line.strip())) and
+        not (BONUS.search(head["title"]) or OTHER_SECTION.search(head["title"]))
+        for line in text.splitlines()
+    )
+    section = "context" if has_body_head else "required"
     # Chinese full stops delimit sentences; ASCII periods stay inside API names.
     for match in re.finditer(r"[^\n\r;；。!?！？]+", text):
         raw = match.group(0)
@@ -57,29 +131,29 @@ def _spans(text: str):
         if not cleaned:
             continue
         start = match.start() + raw.find(cleaned)
-        if OTHER_SECTION.search(cleaned) and (len(cleaned) < 50 or cleaned.endswith((":", "："))):
+        head = _HEADING.match(cleaned)
+        if head:
+            word = head["title"].lower()
+            if BONUS.search(word):
+                section = "bonus"
+            elif OTHER_SECTION.search(word):
+                section = "context"
+            elif DUTY.search(word) or word in {"职位描述", "岗位描述"}:
+                section = "responsibility"
+            else:
+                section = "required"
+            start += head.end()
+            cleaned = cleaned[head.end():]
+            if not cleaned:
+                continue
+        elif OTHER_SECTION.search(cleaned) and (len(cleaned) < 50 or cleaned.endswith((":", "："))):
             section = "context"
             continue
-        heading = cleaned.rstrip(":：").strip().lower()
-        if len(cleaned) < 50 and (cleaned.endswith((":", "：")) or heading in {
-                "requirements", "qualifications", "responsibilities", "preferred qualifications",
-                "任职要求", "岗位要求", "职位要求", "任职资格", "招聘要求", "岗位职责", "职责", "工作内容", "加分项", "优先条件"}):
-            if BONUS.search(cleaned):
-                section = "bonus"
-                continue
-            if QUALIFICATION.search(cleaned):
-                section = "required"
-                continue
-            if DUTY.search(cleaned):
-                section = "responsibility"
-                continue
-        # A leading heading in the same sentence changes its interpretation.
-        if re.match(r"(?:岗位职责|工作职责|职责|工作内容)[:：]", cleaned):
-            section = "responsibility"
-        elif re.match(r"(?:任职要求|岗位要求|任职资格|要求)[:：]", cleaned):
-            section = "required"
-        elif re.match(r"(?:加分项|优先条件|bonus|preferred qualifications)[:：]", cleaned, re.I):
-            section = "bonus"
+        elif (len(cleaned) < 32 and cleaned.endswith((":", "："))
+              and re.match(r"^.+(?:要求|资格|职责|福利|待遇|加分|优先)[）)]?[:：]$", cleaned)):
+            section = ("bonus" if BONUS.search(cleaned) else "responsibility" if DUTY.search(cleaned)
+                       else "context" if OTHER_SECTION.search(cleaned) else "required")
+            continue
         if section == "context" and not LOGISTICS_TEXT.search(cleaned):
             continue
         local_section = "required" if section == "context" else section
@@ -89,7 +163,10 @@ def _spans(text: str):
         boundaries = list(re.finditer(r"[，,]|(?:并且|且|以及|同时|\band\b)\s*(?=(?:具备|拥有|有|熟练|熟悉|独立|至少|能|会|\d|proficien|experien|able|independent))", cleaned, re.I))
         chunks = []
         previous = 0
+        cohorts = [m.span() for m in _COHORT.finditer(cleaned)]
         for boundary in boundaries:
+            if any(start < boundary.start() < end for start, end in cohorts):
+                continue
             following = cleaned[boundary.end():].lstrip()
             if boundary.group(0) in {"，", ","} or re.match(r"(?:具备|拥有|有\S|熟练|熟悉|独立|至少|能|会|\d|proficien|experien|able|independent)", following, re.I):
                 chunks.append((previous, boundary.start()))
@@ -100,7 +177,7 @@ def _spans(text: str):
             quote = piece.strip()
             if quote:
                 offset = start + left + len(piece) - len(piece.lstrip())
-                priority = "bonus" if BONUS.search(quote) else local_section
+                priority = "bonus" if BONUS.search(quote) or _cohort_preferred(quote) else local_section
                 if local_section == "bonus":
                     priority = "bonus"
                 yield quote, offset, offset + len(quote), priority, cleaned
@@ -143,21 +220,14 @@ def _education_components(quote: str, candidate: dict) -> list[dict]:
             status, reason = "direct", "审核教育信息符合学历层级；学位状态按原文判断"
         result.append(_out(status, "education", reason, _kind_facts(candidate, "education"), hard=True,
                            verification="核实学校、学历及岗位是否接受在读本科生" if status == "unknown" else ""))
-    years = [int(y) for y in re.findall(r"(20\d{2})(?:\s*(?:届|年毕业|毕业生)|\s*graduates?)", quote, re.I)]
-    years += [2000 + int(y) for y in re.findall(r"(?<!\d)(2\d)\s*届", quote)]
-    if re.search(r"届|毕业|graduates?", quote, re.I) and re.search(r"(?:或|or|/|、)", quote, re.I):
-        years = [int(y) for y in re.findall(r"20\d{2}", quote)]
-    if years:
-        # Also accept the second year of an explicit graduation-year range.
-        range_match = re.search(r"(20\d{2})\s*[-~至/、]\s*(20\d{2})\s*届", quote)
-        if range_match:
-            years = list(range(int(range_match[1]), int(range_match[2]) + 1))
-        graduation = education.get("graduation_year")
-        status = "unknown" if graduation is None else "direct" if int(graduation) in years else "not_met"
-        result.append(_out(status, "graduation_year", f"岗位允许毕业届别 {years}；审核候选人预计毕业年份 {graduation or '未知'}",
+    graduation = education.get("graduation_year")
+    rule = _graduation_rule(quote, int(graduation) if graduation else None)
+    if rule:
+        status, expr = rule
+        result.append(_out(status, "graduation_year", f"原文届别 {expr}，预计毕业年份 {graduation or '未知'}",
                            _kind_facts(candidate, "education"), hard=True,
                            verification="确认预计毕业年份及岗位允许届别" if status == "unknown" else ""))
-    if re.search(r"(?:仅限|要求|须|需|必须).{0,6}(?:已毕业|毕业生)|应届毕业生", quote) and not years:
+    if re.search(r"(?:仅限|要求|须|需|必须).{0,6}(?:已毕业|毕业生)|应届毕业生", quote) and not rule:
         if education.get("status") == "enrolled":
             result.append(_out("unknown", "graduation_status", "岗位使用应届/毕业生条件，尚不清楚是否接受当前在读实习生",
                                hard=True, verification="请雇主确认2028届在读本科生是否符合"))
@@ -167,7 +237,7 @@ def _education_components(quote: str, candidate: dict) -> list[dict]:
             result.append(_out("unknown", "major", "专业信息未知", hard=True, verification="核实接受专业"))
         elif "电子信息" in quote and "电子信息" in major:
             result.append(_out("direct", "major", "原文允许电子信息专业", _kind_facts(candidate, "education"), hard=True))
-        elif "相关专业" in quote:
+        elif re.search(r"相关专业|相关理工|理工(?:科|类)|或其他专业|等(?:工科|工学|相关)专业|不限于", quote):
             result.append(_out("partial", "major", "电子信息与岗位可能相关，但相关专业范围需雇主确认",
                                _kind_facts(candidate, "education"), hard=True, verification="雇主是否接受电子信息工程专业"))
         elif any(x in quote and x in major for x in ("计算机", "软件工程", "人工智能")):
@@ -177,12 +247,22 @@ def _education_components(quote: str, candidate: dict) -> list[dict]:
     return result
 
 
-def _logistics_components(quote: str, candidate: dict) -> list[dict]:
+def _confirmed_onsite(availability: dict, location: str) -> bool:
+    if availability.get("remote_only") or not location:
+        return False
+    # A single named office city is meaningful. A region, mixed-city list,
+    # rotating assignment or relocation still needs explicit confirmation.
+    return any(re.fullmatch(r"(?:广东省?\s*[-·/]?\s*)?" + re.escape(city) +
+                            r"市?(?:\s*[-·]?\s*[\u4e00-\u9fff]{1,6}区)?", location.strip())
+               for city in availability.get("onsite_locations", []) if isinstance(city, str) and city)
+
+
+def _logistics_components(quote: str, candidate: dict, location: str = "") -> list[dict]:
     availability = candidate.get("availability", {})
     result = []
-    days = re.search(r"(?:每周|一周|周出勤|weekly)\D{0,7}" + NUM + r"\s*(?:天|days?)", quote, re.I)
+    days = _WEEK.search(quote)
     if days:
-        required = _number(days[1])
+        required = _number(days[2] or days[3]) + int(bool(days["more"]))
         minimum = availability.get("days_per_week_min")
         maximum = availability.get("days_per_week_max")
         status = ("unknown" if maximum is None else "not_met" if float(maximum) < required
@@ -190,12 +270,18 @@ def _logistics_components(quote: str, candidate: dict) -> list[dict]:
         result.append(_out(status, "weekly_availability", f"要求每周{required:g}天；用户确认范围为{availability.get('days_per_week_min', '?')}-{maximum or '?'}天",
                            _kind_facts(candidate, "availability"), hard=True,
                            verification="确认是否能固定达到岗位要求的每周出勤天数" if status == "unknown" else ""))
-    duration = re.search(r"(?:至少|不少于|minimum|实习(?:期|时间)?|持续)\D{0,6}" + NUM + r"\s*(?:个)?(?:月|months?)", quote, re.I)
-    if duration:
-        required = _number(duration[1])
+    duration = re.search(r"(?:至少|不少于|minimum|实习(?:期|时间)?|持续)\D{0,6}?" + NUM +
+                         r"(?:\s*[-–—~至]\s*(?:\d+|[一二两三四五六七八九十]))?\s*(?:个)?(?:月|months?)", quote, re.I)
+    half_year = re.search(r"(?:实习|连续|持续|至少|不少于).{0,6}半年", quote)
+    if duration or half_year:
+        required = _number(duration[1]) if duration else 6
         months = availability.get("duration_months")
-        status = "unknown" if months is None else "direct" if float(months) >= required else "not_met"
-        result.append(_out(status, "duration", f"要求至少{required:g}个月；本学期可实习不等于已确认精确月数", hard=True,
+        lower_bound = availability.get("duration_is_minimum") is True
+        status = ("unknown" if months is None else "direct" if float(months) >= required
+                  else "unknown" if lower_bound else "not_met")
+        known = "连续实习月数尚未确认" if months is None else f"已确认{'至少' if lower_bound else ''}{months}个月"
+        result.append(_out(status, "duration", f"要求至少{required:g}个月，{known}",
+                           _kind_facts(candidate, "availability"), hard=True,
                            verification="确认实习结束日期和连续实习月数" if status == "unknown" else ""))
     if re.search(r"无课|全职实习", quote):
         result.append(_out("unknown", "fulltime_intern_schedule", "用户确认4-5天与本学期可参与，未确认无课全职实习安排",
@@ -205,13 +291,22 @@ def _logistics_components(quote: str, candidate: dict) -> list[dict]:
         status = "direct" if minimum is not None and float(minimum) >= 5 else "unknown"
         result.append(_out(status, "fixed_weekdays", "岗位为周一至周五固定工作时间；每周4-5天尚不能证明可固定5天",
                            _kind_facts(candidate, "availability"), hard=True, verification="确认周一至周五固定时间、课程冲突与到场安排" if status == "unknown" else ""))
-    if re.search(r"立即|尽快|一周内|两周内|到岗|入职日期|start date|immediate", quote, re.I):
+    # Attendance frequency says nothing about the earliest start date.
+    timing = _WEEK.sub("", quote)
+    if re.search(r"立即|尽快|一周内|两周内|到岗日期|到岗时间|入职日期|start date|immediate|"
+                 r"(?:月|日|号|前|后|随时|近期|年内|本周|下周|何时|随时可|早|马上|及时|即刻|周内|天内)\s*(?:可|能)?到岗", timing, re.I):
         start = availability.get("start_date")
         result.append(_out("unknown", "start_date", "岗位要求具体到岗时间，候选人起始日期尚未确认" if not start else "已提供候选人到岗日，但需与岗位时间窗口核对",
                            hard=True, verification="确认双方最早到岗日期和岗位截止时间"))
     if re.search(r"现场|线下|坐班|到办公室|onsite|on-site|office.based|hybrid", quote, re.I):
         if availability.get("remote_only") is True:
             result.append(_out("not_met", "work_mode", "明确到场要求与用户remote-only约束冲突", hard=True))
+        elif (_confirmed_onsite(availability, location)
+              and not re.search(r"出差|驻场|轮岗|异地|外派|调动|搬迁", quote)
+              and re.fullmatch(r"(?:要求|能|可|接受|需要|必须|需|在|到|\s)*(?:" + re.escape(location) +
+                               r")?\s*(?:线下|坐班|到办公室|onsite|on-site|hybrid)(?:实习|办公|工作)?", quote, re.I)):
+            result.append(_out("direct", "work_mode", f"已确认可在{location}线下实习",
+                               _kind_facts(candidate, "availability"), hard=True))
         else:
             result.append(_out("unknown", "work_mode", "远程优先不是拒绝线下；候选人到场/通勤安排未确认", hard=True,
                                verification="确认办公地址、到场频次及可行通勤/住宿"))
@@ -268,8 +363,8 @@ def _skill_components(quote: str, candidate: dict) -> list[dict]:
     return components
 
 
-def _components(quote: str, candidate: dict) -> list[dict]:
-    components = _education_components(quote, candidate) + _logistics_components(quote, candidate)
+def _components(quote: str, candidate: dict, location: str = "") -> list[dict]:
+    components = _education_components(quote, candidate) + _logistics_components(quote, candidate, location)
     no_experience = bool(re.search(r"无需.{0,8}(?:经验|工作)|不(?:需要|要求).{0,8}(?:经验|工作)|不限经验|无经验要求|no experience required", quote, re.I))
     exp_range = re.search(NUM + r"\s*[-~至—]\s*" + NUM + r"\s*(?:年|years?).{0,14}(?:经验|工作|experience)", quote, re.I)
     experience = None if no_experience else re.search(NUM + r"\s*(?:年|years?).{0,12}(?:经验|工作|experience)|(?:经验|工作经验|experience).{0,8}" + NUM + r"\s*(?:年|years?)", quote, re.I)
@@ -292,9 +387,11 @@ def extract_requirements(job: dict) -> list[dict]:
              "priority": priority, "source_sentence": sentence, "source_field": "jd_raw"}
             for index, (quote, start, end, priority, sentence) in enumerate(_spans(text), 1)]
     title = job_title(job)
-    for match in re.finditer(r"(?:20\d{2}|2\d)(?:\s*(?:[/、或-]\s*)?(?:20\d{2}|2\d))?\s*届", title):
+    for match in _COHORT.finditer(title):
+        preferred = _COHORT_PREF.match(title[match.end():])
         requirements.append({"id": f"R{len(requirements) + 1:03d}", "quote": match[0],
-                             "start": match.start(), "end": match.end(), "priority": "required",
+                             "start": match.start(), "end": match.end(),
+                             "priority": "bonus" if preferred else "required",
                              "source_sentence": title, "source_field": "role_title"})
     return requirements
 
@@ -319,7 +416,7 @@ def assess(job_or_observation: dict, candidate: dict) -> dict:
     conflicts, unknown, risk, verification = [], [], [], []
     evidence = []
     for requirement in requirements:
-        components = _components(requirement["quote"], candidate)
+        components = _components(requirement["quote"], candidate, str(job.get("location") or ""))
         requirement["components"] = components
         requirement["status"] = _overall(components)
         requirement["fact_ids"] = list(dict.fromkeys(f for c in components for f in c["fact_ids"]))
@@ -369,7 +466,7 @@ def assess(job_or_observation: dict, candidate: dict) -> dict:
         unknown.append({"category": "work_mode", "status": "unknown", "hard": True, "reason": "远程/混合/到场要求未知"})
     elif work_mode in {"onsite", "on-site", "hybrid", "线下", "现场", "混合"}:
         existing = any(u.get("category") == "work_mode" for u in unknown)
-        if not existing and not conflicts:
+        if not existing and not conflicts and not _confirmed_onsite(candidate.get("availability", {}), location):
             unknown.append({"category": "work_mode", "status": "unknown", "hard": True,
                             "reason": f"工作地点{location or '未知'}要求到场；用户远程优先但线下安排未确认"})
     if work_mode in {"remote", "远程"} and location and not re.search(r"广东|中国|全国|不限|anywhere|worldwide|global", location, re.I):
@@ -394,6 +491,7 @@ def assess(job_or_observation: dict, candidate: dict) -> dict:
         family = "工业自动化/机械电气"
     if re.search(r"AI.{0,12}(?:视频|短剧|内容|数据标注|训练师)", title, re.I):
         family = "AI营销/内容/运营"
+    guide = build_guide(candidate, title, requirements)
     required = [r for r in requirements if r["priority"] == "required"]
     bonus = [r for r in requirements if r["priority"] == "bonus"]
     weights = {"direct": 1.0, "partial": 0.35, "unknown": 0.0, "not_met": 0.0}
@@ -405,6 +503,18 @@ def assess(job_or_observation: dict, candidate: dict) -> dict:
     if family == "AI营销/内容/运营":
         direction = (38 if "咨询" in title and re.search(r"工作流|知识库|AI.{0,6}工具", text)
                      else 15 if re.search(r"运营|训练师|标注", title) else 8)
+    if guide:
+        # Give role-specific technical work a fair reading, without letting
+        # lexical overlap or product labels override hard requirements.
+        direction = {
+            "AI 应用与产品": 35, "软件开发": 23, "软件与 AI 测试": 35,
+            "电子硬件": 25, "嵌入式": 23, "运维与设备维护": 16,
+            "内容与产品运营": 18, "市场营销": 15, "产品与实施": 28,
+            "信息安全": -40, "模型预训练": -40, "算法研究": -15,
+        }.get(guide["area"], direction)
+        direction += {"none": -15, "adjacent": 1, "example": 10}[guide["evidence"]]
+        if any("独立编码" in s for s in guide["cautions"]):
+            direction -= 8
     internship = job.get("employment_type") == "internship" or "实习" in title or "intern" in title.lower()
     employment_score = 20 if internship else -10 if employment in {"full_time", "fulltime", "全职", "permanent"} else 0
     location_score = 10 if work_mode in {"remote", "远程"} else 7 if re.search(r"广东|广州|深圳|佛山|东莞|珠海|江门|惠州", location) else 0
@@ -416,6 +526,11 @@ def assess(job_or_observation: dict, candidate: dict) -> dict:
                        "location_preference": location_score, "reviewed_evidence_support": support_score,
                        "hard_conflict_penalty": -penalty}
     explicit_gaps = [e for e in evidence if e["status"] == "not_met" and any(r["id"] == e["requirement_id"] and r["priority"] == "required" for r in requirements)]
+    if guide:
+        risk.extend(guide["cautions"])
+        if guide["excluded"] or guide["evidence"] != "example":
+            unknown.append({"category": "role_review", "hard": False, "status": "unknown",
+                            "reason": guide.get("evidence_limit") or ("只找到相邻场景，请核对任务" if guide["evidence"] == "adjacent" else guide["cautions"][0])})
     if conflicts:
         decision, eligibility = "reject", "not_eligible"
     elif unknown or explicit_gaps:
@@ -428,7 +543,16 @@ def assess(job_or_observation: dict, candidate: dict) -> dict:
         reasons.append(f"{requirement['id']} 可由审核事实 {', '.join(requirement['fact_ids'])} 直接支持：{requirement['quote']}")
     if not reasons:
         reasons.append("尚未找到足以直接支持岗位要求的审核事实；岗位大类仅用于排序")
-    if family == "AI工作流/Agent应用":
+    if guide:
+        if guide["projects"]:
+            first = guide["projects"][0]
+            if guide["evidence"] == "example":
+                reasons.insert(0, f"{guide['area']} · 可展示{first['task']}，原文线索为{'、'.join(first['terms'])}。项目相关性不代表达到岗位要求。")
+            else:
+                reasons.insert(0, guide.get("evidence_limit") or "目前只找到相邻经历，先核对具体工作。")
+        else:
+            reasons.insert(0, guide["cautions"][0])
+    elif family == "AI工作流/Agent应用":
         reasons.insert(0, "岗位任务方向接近真实Agent/工作流项目，建议优先人工核对具体技能和实习条件")
     elif family == "AI营销/内容/运营":
         reasons.insert(0, "存在AI工具与业务流程交集；营销/内容专业要求须独立核验")
@@ -444,7 +568,7 @@ def assess(job_or_observation: dict, candidate: dict) -> dict:
             "requirements": requirements, "R": requirements, "E": evidence,
             "U": unknown + explicit_gaps, "V": verification,
             "required_requirements": required, "bonus_requirements": bonus,
-            "rank_score": score, "job_family": family,
+            "rank_score": score, "job_family": family, "application_guide": guide,
             "ranking_factors": sorting_factors,
             "suggested_review_priority": "high" if score >= 50 else "medium" if score >= 20 else "low",
             "recommendation_reasons": reasons, "risk_notes": list(dict.fromkeys(risk)),

@@ -29,15 +29,21 @@ class Workflow:
         return {"opportunity_id": opportunity_id, "assessment_id": assessment_id, "candidate_hash": candidate["candidate_hash"], "assessment": result}
 
     def prepare(self, opportunity_id: int, *, output_root: str | Path | None = None) -> dict:
-        from .materials import build_packet
+        from .materials import MATERIAL_VERSION, build_packet
+        from .matching import ENGINE_VERSION
         candidate = self.candidate()
         job = self.store.get_opportunity(opportunity_id)
-        current = next((s for s in job["assessments"] if s["revision_id"] == job["current_revision_id"] and s["candidate_hash"] == candidate["candidate_hash"]), None)
+        current = next((s for s in job["assessments"] if s["revision_id"] == job["current_revision_id"]
+                        and s["candidate_hash"] == candidate["candidate_hash"]
+                        and s["payload"].get("engine_version") == ENGINE_VERSION), None)
         if current is None:
             result = self.assess(opportunity_id)
             current = next(s for s in self.store.get_opportunity(opportunity_id)["assessments"] if s["id"] == result["assessment_id"])
         # Idempotent preparation reuses immutable files for exactly the same inputs.
-        previous = next((p for p in job["packets"] if p["assessment_id"] == current["id"] and p["candidate_hash"] == candidate["candidate_hash"] and p["revision_id"] == job["current_revision_id"]), None)
+        previous = next((p for p in job["packets"] if p["assessment_id"] == current["id"]
+                         and p["candidate_hash"] == candidate["candidate_hash"]
+                         and p["revision_id"] == job["current_revision_id"]
+                         and p["payload"].get("material_version") == MATERIAL_VERSION), None)
         if previous:
             self.verify_artifacts(previous)
             return previous
@@ -91,7 +97,19 @@ class Workflow:
         packet = self.store.get_packet(packet_id)
         if expected_digest != packet["packet_digest"]:
             raise StateError("人工批准提供的digest与材料包不一致")
-        return self.store.approve(packet_id, self.candidate()["candidate_hash"], actor=actor, note=note, accept_unknowns=accept_unknowns, review_note=review_note)
+        candidate = self.candidate()
+        if candidate.get("materials", {}).get("resume"):
+            from .candidate import verify_candidate_current
+            from .mail_preflight import verify_job_pdf
+            from .matching import assess
+            verify_candidate_current(candidate)
+            job = self.store.get_opportunity(packet["opportunity_id"])
+            observation = dict(job["observation"]) | {"id": packet["opportunity_id"]}
+            current = assess(observation, candidate)
+            if current["hard_conflicts"] or (current.get("application_guide") or {}).get("excluded"):
+                raise StateError("当前评估存在硬条件冲突或超出求职范围，不能批准")
+            verify_job_pdf(candidate, current, packet["artifacts"]["resume_pdf"])
+        return self.store.approve(packet_id, candidate["candidate_hash"], actor=actor, note=note, accept_unknowns=accept_unknowns, review_note=review_note)
 
     def mark_applied(self, packet_id: int, *, confirmation_type: str, evidence: str, sent_at: str | None = None) -> int:
         return self.store.mark_applied(packet_id, self.candidate()["candidate_hash"], confirmation_type=confirmation_type, evidence=evidence, sent_at=sent_at)

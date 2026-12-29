@@ -147,6 +147,24 @@ class StoreTests(unittest.TestCase):
         first = self.send_fixture(packet_id)
         self.assertEqual(first, self.send_fixture(packet_id))
 
+    def test_boss_preflight_reads_actual_application_and_distinguishes_approval(self):
+        from career_ops.boss_screening import check
+        url = 'https://www.zhipin.com/job_detail/fixture-boss.html'
+        opportunity, packet = self.setup_packet(observation(official_url=url))
+        self.authorize(opportunity, packet)
+        target = {'account': 'fixture-boss', 'identity': {'company': '测试公司', 'job_title': 'AI 工作流实习',
+                  'hr': '示例 HR', 'avatar': 'https://img.bosszhipin.com/avatar/fixture.png', 'job_url': url}}
+        self.assertEqual(check(self.store, target)['status'], 'allow')
+        applied = self.send_fixture(packet)
+        result = check(self.store, target)
+        self.assertEqual(result['status'], 'block')
+        self.assertEqual(result['findings'][0]['code'], 'applied_same_job')
+        self.assertEqual(result['findings'][0]['evidence'][0]['id'], applied)
+        similar = {**target, 'identity': {**target['identity'], 'job_url': url.replace('fixture-boss', 'other')}}
+        self.assertEqual(check(self.store, similar)['status'], 'hold')
+        self.assertEqual(check(self.store, similar)['findings'][0]['code'], 'possible_same_application')
+        self.assertEqual(check(self.store, {**target, 'continuation': True, 'followup': True})['status'], 'allow')
+
     def test_official_platform_unknowns_require_explicit_risk_acceptance(self):
         unknowns = [{"category": "availability", "status": "unknown", "reason": "每周出勤天数待沟通"}]
         opportunity_id, packet_id = self.setup_packet(observation(official_url="", verification_status="official_platform_live"), assessment(decision="hold", unknown_required=unknowns))

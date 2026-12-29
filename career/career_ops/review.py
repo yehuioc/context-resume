@@ -43,6 +43,66 @@ def document(title: str, body: str) -> str:
     return f'<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:; base-uri \'none\'; form-action \'none\'"><title>{esc(title)}</title><style>{STYLE}</style></head><body>{body}</body></html>'
 
 
+def render_contacts(data: dict, output_path: str | Path) -> Path:
+    """A private snapshot, never an invitation to re-send an ambiguous click."""
+    path = private_path(output_path)
+    if path.suffix.lower() != ".html" or not path.is_relative_to(private_path("private/review")):
+        raise ValueError("投递跟进页仅可保存为 private/review 下的 HTML")
+    title = "实习投递跟进"
+    stages = {"waiting":"等待回看", "check_due":"到期，查会话", "unknown_time":"日期待核",
+              "checked_no_visible_reply":"回看未见回复", "hr_reply":"招聘方已回复", "hiring_manager_reply":"主管已回复",
+              "interview":"面试", "offer":"录用", "withdrawn":"已撤回", "rejected":"明确未通过",
+              "delivery_failed":"永久退信 · 不再追发"}
+    rows = data["rows"]
+    first = data.get("since") or "全部历史"
+    received = sum(r.get("response") in {"hr_reply","hiring_manager_reply","interview","offer","rejected"} for r in rows)
+    body = [f'<h1>{title}</h1><p class="meta">{esc(first)} 至 {esc(data["as_of"])} · 北京时间 · 本机记录快照</p>',
+            f'<section><b>已发正文 {len(rows)} 条</b>　涉及 {data["employers"]} 个公司名称　'
+            f'有简历回执 {data["resume_sent"]} 条　全部地址退信 {data["failed"]} 条　有回复记录 {received} 条　到期回看 {data["check_due"]} 条',
+            '<p>简历回执只说明附件发出。正文回执、附件、招聘方实际回复分别核对。没有记录时，阅读及结果均未知。</p>',
+            '<p class="meta">首查在发出后第 2 个工作日（仅按周一至周五估算），复查在发出后第 7 天。仅供回看，不自动提醒或追发。</p></section>']
+    def posting(r):
+        label = safe_link(r["source_url"], r["role_title"]) if r.get("source_url") else esc(r["role_title"])
+        where = " · " + esc(r["location"]) if r.get("location") else ""
+        return f'<b>{esc(r["company"])}</b>{where}<br>{label}'
+    if data.get("pending"):
+        body.append('<section class="warning"><h2>先核对会话，避免重复联系</h2>'
+                    '<p>以下没有完整的自荐发送回执，不计入上方数字。平台可能已经自动打过招呼。</p><table>')
+        for r in data["pending"]:
+            body.append(f'<tr><td>{posting(r)}</td><td>{esc(r["attempted_at"][:16].replace("T"," "))}</td>'
+                        f'<td>{esc(r["step"])}</td></tr>')
+        body.append('</table></section>')
+    for channel, heading in (("gmail", "邮件"), ("boss", "BOSS 直聘")):
+        group = [r for r in rows if r["channel"] == channel]
+        if not group:
+            continue
+        body.append(f'<section><h2>{heading} · {len(group)}</h2><div style="overflow:auto"><table>'
+                    '<tr><th>公司与岗位来源</th><th>发出时间与材料</th><th>反馈</th><th>回看日期</th></tr>')
+        for r in group:
+            when = esc(r["sent_at"][:16].replace("T"," ") if r["sent_at"] else "日期待核")
+            if channel == "gmail":
+                when = safe_link("https://mail.google.com/mail/u/0/#all/" + r["thread_id"], when + " · 原邮件")
+            material = "简历已发" if r["resume_sent"] else ("应聘咨询 · 无附件" if channel == "gmail" else "站内自荐 · 未见附件回执")
+            if r.get("local_file"):
+                file = private_path(r["local_file"])
+                href = quote(Path(os.path.relpath(file, path.parent)).as_posix(), safe="/")
+                material = f'<a href="{esc(href)}">{esc(file.stem)}.pdf</a>' if file.is_file() else "已发附件 · 本地文件缺失"
+            stage = esc(stages.get(r["stage"], "待核对"))
+            if r.get("failed_recipients") and not r["delivery_failed"]:
+                stage += "<br>部分地址退信"
+            if r.get("checked_at"):
+                stage += '<br>上次查看 ' + esc(r["checked_at"][:10])
+            if r.get("notes"):
+                stage += '<details><summary>岗位备注</summary>' + "".join(f'<p>{esc(note)}</p>' for note in r["notes"]) + '</details>'
+            checks = "<br>".join(("<b>" + esc(d) + "</b>") if d == r["next_check"] else esc(d)
+                                  for d in r["checks"]) if r["next_check"] else "—"
+            body.append(f'<tr><td>{posting(r)}</td><td>{when}<br>{material}</td><td>{stage}</td><td>{checks}</td></tr>')
+        body.append('</table></div></section>')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(document(title, "".join(body)), encoding="utf-8")
+    return path
+
+
 def render_review(opportunity: dict, packet: dict | None, output_path: str | Path) -> Path:
     obs = opportunity["observation"]
     title = f'{opportunity["company"]} · {opportunity["role_title"]}'
@@ -82,7 +142,23 @@ def reasons(entries: list | None, *, limit: int = 3) -> str:
 
 def assessment_summary(assessment: dict) -> str:
     direct = [r.get("quote", "") for r in assessment.get("requirements", []) if r.get("status") == "direct"]
-    return f'<p>系统建议：<strong>{esc(assessment.get("decision", "hold"))}</strong>。排序分 {esc(assessment.get("rank_score", "—"))} 仅辅助审阅。</p><p>关键匹配：{esc("；".join(direct[:3]) or "未找到直接证据覆盖")}</p><p>必填未知：{esc(reasons(assessment.get("unknown_required")))}</p><p>硬条件冲突：{esc(reasons(assessment.get("hard_conflicts")))}</p>'
+    guide = assessment.get("application_guide") or {}
+    summary = (f'<p>系统建议 <strong>{esc(assessment.get("decision", "hold"))}</strong> · '
+               f'排序分 {esc(assessment.get("rank_score", "—"))} 仅辅助审阅。</p>'
+               f'<p>已覆盖的要求　{esc("、".join(direct[:3]) or "未找到直接证据")}</p>'
+               f'<p>尚需核实　{esc(reasons(assessment.get("unknown_required")))}</p>'
+               f'<p>硬条件冲突　{esc(reasons(assessment.get("hard_conflicts")))}</p>')
+    if not guide:
+        return summary
+    edition = {"product": "产品与实施", "qa": "软件测试与 AI 评测", "ai": "AI 应用与工作流",
+               "electronics": "电子信息工程"}.get(guide["direction"], guide["direction"])
+    evidence = {"none": "未找到对应项目", "example": "有可以核对的项目", "adjacent": "只有相邻经历"}
+    summary += (f'<p><strong>{esc(guide["area"])}</strong> · 参考{esc(edition)}版 · '
+                f'{esc(evidence.get(guide["evidence"], "待确认"))}</p>')
+    for project in guide.get("projects", [])[:2]:
+        summary += (f'<p>{esc("、".join(project["terms"]))} → {esc(project["task"])} '
+                    f'({esc(project["project_id"])})</p>')
+    return summary + "".join(f'<p>{esc(x)}</p>' for x in guide.get("cautions", []))
 
 
 def render_report(store: Store, output_path: str | Path, *, limit: int = 100) -> Path:

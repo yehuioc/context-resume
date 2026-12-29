@@ -13,10 +13,10 @@ from urllib.parse import urlparse
 
 from .candidate import (PROJECT_ROOT, WORKSPACE_ROOT, CandidateError, approved_text,
                         canonical_hash, sha256_bytes, verify_candidate_current)
-from .matching import assess, jd_text, job_id, job_title, verify_requirement_offsets
+from .matching import _term_present, assess, jd_text, job_id, job_title, verify_requirement_offsets
 from .config import private_path, private_reference
 
-MATERIAL_VERSION = "career-materials-v2"
+MATERIAL_VERSION = "career-materials-v7"
 
 
 class MaterialError(ValueError):
@@ -65,6 +65,9 @@ def _facts(candidate: dict) -> dict:
 
 def _select_facts(candidate: dict, assessment: dict) -> list[str]:
     """Rank reviewed project groups; keep role/education and retrieval boundaries."""
+    if "resume" in candidate.get("materials", {}):
+        from .editions import select
+        return [line["fact_id"] for line in select(candidate, assessment)[1] if "fact_id" in line]
     known = _facts(candidate)
     material = candidate.get("materials", {})
     relevance = {fact_id: 0 for fact_id in known}
@@ -73,6 +76,7 @@ def _select_facts(candidate: dict, assessment: dict) -> list[str]:
             if fact_id in relevance:
                 relevance[fact_id] += 3 if requirement["priority"] == "required" else 1
     selected = []
+    selected += material.get("availability_fact_ids", [])
     selected += material.get("intro_fact_ids", [])
     selected += material.get("skill_fact_ids", [])
     projects = material.get("primary_fact_ids", []) or [f["id"] for f in candidate["facts"] if f.get("kind") == "project"]
@@ -82,11 +86,12 @@ def _select_facts(candidate: dict, assessment: dict) -> list[str]:
         if fact_id in known:
             groups.setdefault(known[fact_id].get("project_id", fact_id), []).append(fact_id)
     sorted_groups = sorted(groups.values(), key=lambda ids: -sum(relevance[i] for i in ids))
-    target = " ".join(r["quote"] for r in assessment["requirements"])
-    if assessment.get("job_family") == "AI工作流/Agent应用" and not re.search(r"Telegram|日报|SQLite|消息幂等", target, re.I):
-        anchors = {"project-brain": 0, "personal-workbench": 1, "daily-bot": 2}
-        sorted_groups.sort(key=lambda ids: anchors.get(known[ids[0]].get("project_id"), 3))
-    for ids in sorted_groups:
+    # Relevance leads; ties preserve the reviewed profile's project preference.
+    # A broad role label must not override the actual requirements or that choice.
+    limit = material.get("max_projects", len(sorted_groups))
+    if type(limit) is not int or (limit < 1 and sorted_groups):
+        raise MaterialError("max_projects 需为正整数")
+    for ids in sorted_groups[:limit]:
         selected += sorted(ids, key=lambda i: -relevance[i])
     selected += material.get("required_fact_ids", [])
     # These facts are mandatory even when a malformed material preference omits them.
@@ -97,13 +102,17 @@ def _select_facts(candidate: dict, assessment: dict) -> list[str]:
 def _claim(candidate: dict, fact_id: str, text: str, *, surface: str, position: str) -> dict:
     approved_text(candidate, fact_id, text)
     fact = _facts(candidate)[fact_id]
+    sources = [fact["source"], *fact.get("supporting_sources", [])]
     return {"text": text, "fact_ids": [fact_id], "surface": surface, "position": position,
-            "source_hashes": [fact["source"]["sha256"]], "source_paths": [fact["source"]["path"]],
-            "source_locators": [fact["source"]["locator"]], "fact_versions": [fact["version"]],
+            "source_hashes": [s["sha256"] for s in sources], "source_paths": [s["path"] for s in sources],
+            "source_locators": [s["locator"] for s in sources], "fact_versions": [fact["version"]],
             "candidate_hash": candidate["candidate_hash"], "claim_type": "approved_fact_sentence"}
 
 
 def _resume(candidate: dict, job: dict, assessment: dict) -> tuple[str, list[dict], list[dict]]:
+    if "resume" in candidate.get("materials", {}):
+        from .editions import compose
+        return compose(candidate, assessment)
     selected = _select_facts(candidate, assessment)
     known = _facts(candidate)
     claims, blocks = [], []
@@ -129,12 +138,16 @@ def _resume(candidate: dict, job: dict, assessment: dict) -> tuple[str, list[dic
         if _url(contact.get(key)):
             blocks.append({"kind": "link", "text": label + "：" + contact[key], "url": contact[key]})
     sections: OrderedDict[str, list[str]] = OrderedDict()
+    sections["实习安排"] = [i for i in selected if i in material.get("availability_fact_ids", [])]
     sections["个人概述"] = [i for i in selected if i in material.get("intro_fact_ids", [])]
     sections["技能与实践边界"] = [i for i in selected if known[i].get("kind") == "skill"]
+    project_headings = {}
     for fact_id in selected:
         fact = known[fact_id]
         if fact.get("kind") == "project":
-            sections.setdefault(fact.get("project_name") or "项目实践", []).append(fact_id)
+            name = fact.get("project_name") or "项目实践"
+            heading = project_headings.setdefault(fact.get("project_id") or name, name)
+            sections.setdefault(heading, []).append(fact_id)
     sections["教育背景"] = [i for i in selected if known[i].get("kind") == "education"]
     sections["本人职责"] = [i for i in selected if known[i].get("kind") == "role" and i not in sections["个人概述"]]
     lines = [_provenance(f"career-ops {MATERIAL_VERSION}；JD {assessment['jd_hash']}；profile {candidate['candidate_hash']}").rstrip(), "", "# " + _md(headline), "", "应聘岗位：" + _md(target), ""]
@@ -166,6 +179,10 @@ def resume_html(blocks: list[dict]) -> str:
             rendered.append("<h1>" + text + "</h1>")
         elif kind == "heading":
             rendered.append("<h2>" + text + "</h2>")
+        elif kind == "project":
+            rendered.append("<h3>" + text + "</h3>")
+        elif kind in {"school", "skill", "course", "meta", "availability"}:
+            rendered.append('<p class="bullet">' + text + "</p>")
         elif kind == "bullet":
             rendered.append('<p class="bullet">• ' + text + "</p>")
         elif kind == "link" and _url(block.get("url")):
@@ -206,13 +223,55 @@ def _assessment_md(job: dict, assessment: dict) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _outreach(candidate: dict, job: dict) -> tuple[dict[str, str], list[dict]]:
+def _contact_examples(candidate: dict, assessment: dict) -> list[str]:
+    """A project may rank high as a whole while its first bullet is unrelated."""
+    facts = _facts(candidate)
+    approved = set(candidate.get("materials", {}).get("evidence_fact_ids", []))
+    related = {}
+    guide = assessment.get("application_guide") or {}
+    if guide and (guide["excluded"] or guide["evidence"] != "example"):
+        return []
+    if guide:
+        from .role_focus import example_affinity
+        first = guide["projects"][0]["project_id"]
+    for fid in _select_facts(candidate, assessment):
+        fact = facts[fid]
+        if fid not in approved or fact.get("kind") != "project" or fact.get("resume_only"):
+            continue
+        if guide and fact.get("project_id") != first:
+            continue
+        matches = [r for r in assessment["requirements"] if fid in r.get("fact_ids", [])]
+        affinity = example_affinity(assessment, fact) if guide else 0
+        if not matches and not affinity:
+            continue
+        terms = {t for c in candidate.get("capabilities", []) if fid in c.get("fact_ids", [])
+                 for t in c.get("aliases", []) if _term_present(t, fact["text"])}
+        direct = sum(3 if r.get("priority") == "required" else 1 for r in matches
+                     if any(_term_present(t, r.get("quote", "")) for t in terms))
+        if guide and not (direct or affinity):
+            continue
+        related[fid] = 5 * affinity + direct
+    by_project = {}
+    for fid in sorted(related, key=lambda i: -related[i]):
+        if related[fid] == 0 and by_project:
+            break
+        by_project.setdefault(facts[fid].get("project_id", fid), fid)
+    return list(by_project.values())[:2]
+
+
+def _outreach(candidate: dict, job: dict, assessment: dict) -> tuple[dict[str, str], list[dict]]:
     known = _facts(candidate)
     material = candidate.get("materials", {})
     name = _safe_label(candidate["identity"]["name"])
     title = _safe_label(job_title(job))
-    evidence_ids = material.get("evidence_fact_ids", [])[:3]
-    intro_ids = material.get("intro_fact_ids", [])[:1]
+    approved = material.get("evidence_fact_ids", [])
+    # Only cite matching projects present in this particular resume. Keep
+    # any explicitly configured non-project references in the evidence file.
+    examples = _contact_examples(candidate, assessment)
+    evidence_ids = (examples + [i for i in approved if known[i].get("kind") != "project" and not known[i].get("resume_only")])[:3]
+    intro_ids = [i for i in material.get("required_fact_ids", []) if known[i].get("kind") == "education"]
+    if not intro_ids:
+        intro_ids = material.get("intro_fact_ids", [])[:1]
     role_ids = [i for i in material.get("required_fact_ids", []) if known[i].get("kind") == "role"]
     availability_ids = material.get("availability_fact_ids", [])
     claims = []
@@ -225,12 +284,13 @@ def _outreach(candidate: dict, job: dict) -> tuple[dict[str, str], list[dict]]:
         return result
     intro = sentences(intro_ids, "greeting")
     available = sentences(availability_ids, "greeting")
-    role = sentences(role_ids, "greeting")
-    greeting = "您好，我是" + name + "，希望应聘贵公司的「" + title + "」。\n\n" + "\n".join(intro + role + available) + "\n\n可以提供与岗位相关的项目证据，期待进一步沟通岗位任务和实际到岗安排。\n"
-    email = "主题：应聘「" + title + "」｜" + name + "\n\n" + greeting + "\n相关项目证据：\n"
-    for fact_id in intro_ids + role_ids + availability_ids:
-        claims.append(_claim(candidate, fact_id, approved_text(candidate, fact_id), surface="email", position="body"))
-    for fact_id in evidence_ids:
+    opening = "您好，我是" + name + "，希望应聘贵公司的「" + title + "」。\n"
+    example = sentences(examples[:1], "greeting")
+    greeting = opening + ("".join(example) + "\n" if example else "") + "".join(intro + available)
+    greeting += "方便发份简历给您看看吗？\n"
+    email = "主题：应聘「" + title + "」｜" + name + "\n\n" + opening
+    email += "".join(sentences(intro_ids + availability_ids + role_ids, "email")) + "\n"
+    for fact_id in examples:
         text = approved_text(candidate, fact_id)
         email += "- " + text + "\n"
         claims.append(_claim(candidate, fact_id, text, surface="email", position="related_evidence"))
@@ -239,10 +299,7 @@ def _outreach(candidate: dict, job: dict) -> tuple[dict[str, str], list[dict]]:
         email += "\n" + " ｜ ".join(str(contact[k]) for k in ("phone", "email") if contact.get(k)) + "\n"
     # The spoken script is bounded by count, not an unverified promise of speaking speed.
     oral_ids = list(role_ids or intro_ids)
-    if evidence_ids:
-        # Choose the shortest approved project sentence to keep the oral draft compact.
-        project_id = min(evidence_ids, key=lambda i: len(known[i]["text"]))
-        oral_ids.append(project_id)
+    oral_ids.extend(examples[:1])
     self_intro = "大家好，我是" + name + "。\n" + "\n".join(sentences(oral_ids, "self_intro")) + "\n"
     self_intro += "希望进一步沟通岗位任务。\n"
     evidence = []
@@ -265,8 +322,10 @@ def verify_claim_audit(candidate: dict, audit: dict) -> None:
         if len(ids) != 1 or ids[0] not in known:
             raise MaterialError("每项候选人主张必须映射到一个审核事实句子")
         fact_id = ids[0]
-        approved_text(candidate, fact_id, claim.get("text"))
-        if claim.get("source_hashes") != [known[fact_id]["source"]["sha256"]] or claim.get("fact_versions") != [known[fact_id]["version"]]:
+        if not claim.get("text"):
+            raise MaterialError("主张缺少原句")
+        expected = _claim(candidate, fact_id, claim["text"], surface=claim.get("surface"), position=claim.get("position"))
+        if any(claim.get(k) != expected[k] for k in ("source_hashes", "source_paths", "source_locators", "fact_versions", "candidate_hash")):
             raise MaterialError("主张来源哈希或事实版本被篡改")
 
 
@@ -293,7 +352,7 @@ def build_packet(observation: dict, candidate: dict, assessment: dict,
         raise MaterialError("原简历基线已变化")
     baseline = baseline_bytes.decode("utf-8-sig")
     resume, claims, blocks = _resume(candidate, observation, assessment)
-    outreach, additional = _outreach(candidate, observation)
+    outreach, additional = _outreach(candidate, observation, assessment)
     claims += additional
     audit = {"schema_version": "career-claim-audit-v1", "material_version": MATERIAL_VERSION,
              "candidate_hash": candidate["candidate_hash"], "baseline_hash": candidate["baseline_hash"],
@@ -317,10 +376,20 @@ def build_packet(observation: dict, candidate: dict, assessment: dict,
              "evidence": output / "related-evidence.json", "review": output / "review.md"}
     _write(files["jd"], text)
     _write(files["assessment"], _json(assessment))
-    _write(files["assessment_md"], _assessment_md(observation, assessment))
+    report = _assessment_md(observation, assessment)
+    if assessment.get("application_guide") and not any(
+            claim["surface"] == "email" and claim["position"] == "related_evidence" for claim in additional):
+        report += ("\n## 首次联系仍需核对\n\n"
+                   "当前简历中未找到同时贴合这个岗位、可用于首联的审核句。"
+                   "草稿只含基础信息。先核对工作内容或补充可验证的作品，避免拿其他项目填空。\n")
+    _write(files["assessment_md"], report)
     _write(files["resume_md"], resume)
     _write(files["resume_html"], resume_html(blocks))
     _write(files["claim_audit"], _json(audit))
+    if "resume" in candidate.get("materials", {}):
+        from .editions import comparison
+        files["comparison"] = output / "editorial-comparison.md"
+        _write(files["comparison"], comparison(candidate, blocks))
     _write(files["diff"], diff)
     for kind, content in outreach.items():
         _write(files[kind], content)

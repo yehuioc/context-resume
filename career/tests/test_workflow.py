@@ -29,17 +29,23 @@ class WorkflowTests(unittest.TestCase):
 
     def test_prepare_replays_same_packet_and_refuses_modified_files(self):
         def build(obs, candidate, result, output_dir):
+            from career_ops.materials import MATERIAL_VERSION
             files = {}
             for name in REQUIRED_ARTIFACTS:
                 path = output_dir / (name + ".txt")
                 path.write_text("workflow fixture " + name, encoding="utf-8")
                 files[name] = str(path)
-            return {"status": "review_ready", "candidate_hash": candidate["candidate_hash"], "jd_hash": obs["jd_hash"], "files": files}
+            return {"status": "review_ready", "material_version": MATERIAL_VERSION,
+                    "candidate_hash": candidate["candidate_hash"], "jd_hash": obs["jd_hash"], "files": files}
         with patch.object(self.workflow, "candidate", return_value={"candidate_hash": "fixture-candidate"}), patch("career_ops.matching.assess", return_value=assessment()), patch("career_ops.materials.build_packet", side_effect=build) as builder:
             first = self.workflow.prepare(self.opportunity_id, output_root=self.root / "packets")
             second = self.workflow.prepare(self.opportunity_id, output_root=self.root / "packets")
             self.assertEqual(first["id"], second["id"])
             self.assertEqual(builder.call_count, 1)
+            with patch("career_ops.materials.MATERIAL_VERSION", "next-generator"):
+                updated = self.workflow.prepare(self.opportunity_id, output_root=self.root / "packets")
+                self.assertNotEqual(first["id"], updated["id"])
+                self.assertEqual(self.workflow.prepare(self.opportunity_id, output_root=self.root / "packets")["id"], updated["id"])
             private_path(first["artifacts"]["resume_md"]["path"]).write_text("edited", encoding="utf-8")
             with self.assertRaises(StateError): self.workflow.prepare(self.opportunity_id, output_root=self.root / "packets")
 

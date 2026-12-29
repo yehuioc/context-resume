@@ -5,6 +5,7 @@ import datetime as dt
 import hashlib
 import json
 import sqlite3
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -181,6 +182,8 @@ class Store:
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
+        from .boss_review import SCHEMA as BOSS_REVIEW_SCHEMA
+        self.conn.executescript(BOSS_REVIEW_SCHEMA)
         for table in ("jd_revisions", "observations", "assessments", "packets", "human_decisions", "approvals", "applications", "interactions", "events", "legacy_records"):
             for verb in ("UPDATE", "DELETE"):
                 self.conn.execute(f"CREATE TRIGGER IF NOT EXISTS immutable_{table}_{verb.lower()} BEFORE {verb} ON {table} BEGIN SELECT RAISE(ABORT,'immutable {table}'); END")
@@ -199,7 +202,7 @@ class Store:
         self.conn.execute("INSERT OR IGNORE INTO events(opportunity_id,event_type,detail_json,event_key,occurred_at,created_at) VALUES(?,?,?,?,?,?)",
                           (opportunity_id, event_type, canonical_json(detail), key, occurred_at or now_iso(), now_iso()))
 
-    def ingest_observation(self, observation: dict[str, Any]) -> dict:
+    def ingest_observation(self, observation: dict[str, Any], *, manage_transaction: bool = True) -> dict:
         obs = dict(observation)
         company, title = str(obs.get("company", "")).strip(), str(obs.get("role_title", obs.get("title", ""))).strip()
         if not company or not title:
@@ -231,7 +234,7 @@ class Store:
         # Retrieval timestamps and source-specific payload do not create new JD versions.
         revision_payload = {k: v for k, v in obs.items() if k not in {"observed_at", "source_payload", "source_channel", "source_url", "external_id", "verification_evidence"}}
         revision_digest = digest(revision_payload)
-        with self.conn:
+        with self.conn if manage_transaction else nullcontext():
             seen = self.conn.execute("SELECT opportunity_id,revision_id FROM observations WHERE observation_digest=?", (observation_digest,)).fetchone()
             if seen:
                 return {**dict(seen), "created": False, "revised": False}
@@ -289,6 +292,12 @@ class Store:
         result["contacts"] = [dict(r) for r in self.conn.execute("SELECT * FROM contacts WHERE opportunity_id=?", (opportunity_id,))]
         result["next_actions"] = [dict(r) for r in self.conn.execute("SELECT * FROM next_actions WHERE opportunity_id=? ORDER BY id", (opportunity_id,))]
         result["interactions"] = [dict(r) for r in self.conn.execute("SELECT * FROM interactions WHERE opportunity_id=? ORDER BY occurred_at,id", (opportunity_id,))]
+        boss_message_sources = {e['detail']['interaction_id']: e['detail'] for e in result['events'] if e['event_type'] == 'boss_message_observed'}
+        for interaction in result['interactions']:
+            if source := boss_message_sources.get(interaction['id']):
+                interaction['boss_source'] = source
+        from .boss_review import read
+        result['boss_reviews'] = read(self, opportunity_id=opportunity_id)
         return result
 
     def list_opportunities(self, *, status: str | None = None, limit: int = 100) -> list[dict]:
